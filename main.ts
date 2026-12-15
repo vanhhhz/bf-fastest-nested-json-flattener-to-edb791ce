@@ -1,13 +1,28 @@
 import { readdirSync, readFileSync, openSync, writeSync, closeSync } from 'node:fs';
 
-const NEEDS_QUOTE = /[,"\n\r]/;
-const DQUOTE = /"/g;
-
 function csvEscape(s) {
-  if (NEEDS_QUOTE.test(s)) {
-    return s.indexOf('"') === -1 ? '"' + s + '"' : '"' + s.replace(DQUOTE, '""') + '"';
+  const len = s.length;
+  let needsQuote = false;
+  for (let i = 0; i < len; i++) {
+    const c = s.charCodeAt(i);
+    if (c <= 44) {
+      if (c === 34) {
+        let out = '"' + s.slice(0, i) + '""';
+        let last = i + 1;
+        for (let j = last; j < len; j++) {
+          if (s.charCodeAt(j) === 34) {
+            out += s.slice(last, j) + '""';
+            last = j + 1;
+          }
+        }
+        return out + s.slice(last) + '"';
+      }
+      if (c === 44 || c === 10 || c === 13) {
+        needsQuote = true;
+      }
+    }
   }
-  return s;
+  return needsQuote ? '"' + s + '"' : s;
 }
 
 function main() {
@@ -36,9 +51,9 @@ function main() {
 
   const rootChildren = Object.create(null);
   const rowStart = new Int32Array(numRows + 1);
-  let cellCap = Math.max(1024, numRows * 8);
+  let cellCap = Math.max(1024, numRows * 16);
   let cellCols = new Int32Array(cellCap);
-  const cellVals = [];
+  const cellVals = new Array(cellCap);
   let cellLen = 0;
 
   function pushCell(colId, val) {
@@ -47,6 +62,7 @@ function main() {
       const next = new Int32Array(cellCap);
       next.set(cellCols);
       cellCols = next;
+      cellVals.length = cellCap;
     }
     cellCols[cellLen] = colId;
     cellVals[cellLen] = val;
@@ -100,14 +116,7 @@ function main() {
         } else if (len === 1 && typeof val[0] !== 'object' && typeof val[0] !== 'string') {
           pushCell(id, '[' + val[0] + ']');
         } else {
-          const s = JSON.stringify(val);
-          if (s.indexOf('"') !== -1) {
-            pushCell(id, '"' + s.replace(DQUOTE, '""') + '"');
-          } else if (s.indexOf(',') !== -1) {
-            pushCell(id, '"' + s + '"');
-          } else {
-            pushCell(id, s);
-          }
+          pushCell(id, csvEscape(JSON.stringify(val)));
         }
       } else {
         let sub = node.children;
@@ -144,7 +153,7 @@ function main() {
   }
 
   let chunk = headerEsc.join(',') + '\n';
-  const CHUNK_LIMIT = 262144;
+  const CHUNK_LIMIT = 16384;
   const commas = ','.repeat(numCols - 1);
   const emptyRow = commas + '\n';
   const rowBuf = new Array(numCols).fill('');
@@ -175,19 +184,56 @@ function main() {
       let prev = 0;
       for (let i = 0; i < cnt; i++) {
         const c = spCols[i];
-        if (c > prev) chunk += commas.slice(0, c - prev);
-        chunk += spVals[i];
+        const gap = c - prev;
+        if (gap === 1) {
+          chunk += ',' + spVals[i];
+        } else if (gap > 1) {
+          chunk += commas.slice(0, gap) + spVals[i];
+        } else {
+          chunk += spVals[i];
+        }
         prev = c;
       }
-      if (lastCol > prev) chunk += commas.slice(0, lastCol - prev);
-      chunk += '\n';
-    } else {
-      for (let i = start; i < end; i++) {
-        rowBuf[oldToNew[cellCols[i]]] = cellVals[i];
+      const rem = lastCol - prev;
+      if (rem === 1) {
+        chunk += ',\n';
+      } else if (rem > 1) {
+        chunk += commas.slice(0, rem) + '\n';
+      } else {
+        chunk += '\n';
       }
-      chunk += rowBuf.join(',') + '\n';
+    } else {
+      let minC = numCols;
+      let maxC = -1;
       for (let i = start; i < end; i++) {
-        rowBuf[oldToNew[cellCols[i]]] = '';
+        const c = oldToNew[cellCols[i]];
+        rowBuf[c] = cellVals[i];
+        if (c < minC) minC = c;
+        if (c > maxC) maxC = c;
+      }
+      let prev = 0;
+      for (let c = minC; c <= maxC; c++) {
+        const v = rowBuf[c];
+        if (v !== '') {
+          const gap = c - prev;
+          if (gap === 1) {
+            chunk += ',' + v;
+          } else if (gap > 1) {
+            chunk += commas.slice(0, gap) + v;
+          } else {
+            chunk += v;
+          }
+          rowBuf[c] = '';
+          prev = c;
+        }
+      }
+      const rem = lastCol - prev;
+      if (rem === 1) {
+        chunk += ',\n';
+      } else if (rem > 1) {
+        chunk += commas.slice(0, rem) + '\n';
+      } else {
+        chunk += '\n';
       }
     }
     if (chunk.length >= CHUNK_LIMIT) {
